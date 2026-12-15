@@ -755,3 +755,199 @@ let listMenuDevices (): MenuDevice list =
     with e ->
         Debug.WriteLine("listMenuDevices failed: " + e.Message)
         []
+
+// ---------- Phase 4: per-application exclusion ----------
+//
+// The excludedApps property lists process names, separated by
+// commas (semicolons also work), for example:
+//   excludedApps=BambuStudio.exe
+// While the cursor is over a window of a listed application,
+// right-button presses pass through without entering scroll
+// mode, whatever device they came from. This is for applications
+// that use right-drag themselves (e.g. Bambu Studio orbits the
+// view with it), where W10Wheel's right-drag scrolling conflicts.
+//
+// The window under the cursor is used, not the foreground
+// window: the right-drag acts on the window under the cursor,
+// which is not necessarily the active one (clicking an inactive
+// window's client area, multi-monitor setups). The top-level
+// ancestor (GA_ROOT) is resolved so child controls do not hide
+// the owning application, and the process name comes from
+// QueryFullProcessImageName on a limited-information handle, so
+// no elevation is needed for same-user applications.
+//
+// Names are compared case-insensitively on the file name only,
+// with or without the ".exe" suffix, so "BambuStudio",
+// "bambustudio.exe" and a full path all match. The name as
+// written is kept for display in the tray menu.
+//
+// Everything here runs inside the low-level mouse hook callback
+// or the tray menu, so failures are caught and treated as
+// "not excluded" (conventional behaviour); the process must
+// never go down because an application could not be identified.
+
+let private excludedAppsLock = obj()
+// normalized name -> name as written (for menu display)
+let mutable private excludedApps: Map<string, string> = Map.empty
+
+let private normalizeAppName (name: string): string =
+    let trimmed = name.Trim().Trim('"')
+    let baseName =
+        trimmed.Split([| '\\'; '/' |])
+        |> Array.last
+    let lowered = baseName.ToLowerInvariant()
+    if lowered.EndsWith(".exe") then
+        lowered.Substring(0, lowered.Length - 4)
+    else
+        lowered
+
+let private parseExcludedApps (value: string): Map<string, string> =
+    value.Split([| ','; ';' |],
+                StringSplitOptions.RemoveEmptyEntries)
+    |> Array.choose (fun token ->
+        let name = token.Trim()
+        if name = "" then
+            None
+        else
+            Some(normalizeAppName name, name))
+    |> Map.ofArray
+
+// Called from Ctx.loadProperties. Returns the number of
+// applications configured.
+let setExcludedApps (value: string option): int =
+    let parsed =
+        match value with
+        | Some v -> parseExcludedApps v
+        | None -> Map.empty
+    lock excludedAppsLock (fun () -> excludedApps <- parsed)
+    parsed.Count
+
+let isAppExclusionEnabled (): bool =
+    lock excludedAppsLock (fun () -> not excludedApps.IsEmpty)
+
+// Excluded application names as written, sorted for the menu.
+let getExcludedApps (): string list =
+    lock excludedAppsLock (fun () ->
+        excludedApps
+        |> Map.toList
+        |> List.map snd
+        |> List.sortBy (fun name -> name.ToLowerInvariant()))
+
+// Add or remove one application. Returns the new number of
+// excluded applications.
+let setAppExcluded (name: string) (excluded: bool): int =
+    lock excludedAppsLock (fun () ->
+        let key = normalizeAppName name
+        excludedApps <-
+            if excluded then
+                excludedApps.Add(key, name)
+            else
+                excludedApps.Remove(key)
+        excludedApps.Count)
+
+// Current excluded set as an excludedApps property value,
+// sorted for a stable file. None when nothing is excluded, so
+// the caller can remove the key instead of writing an empty one.
+let excludedAppsPropertyValue (): string option =
+    match getExcludedApps () with
+    | [] -> None
+    | names -> Some(String.Join(",", names))
+
+// Process file name (e.g. "BambuStudio.exe") owning a window,
+// or None when it cannot be determined.
+let processNameOfWindow (hWnd: nativeint): string option =
+    try
+        if hWnd = IntPtr.Zero then
+            None
+        else
+            let mutable pid = 0u
+            WinAPI.GetWindowThreadProcessId(hWnd, &pid) |> ignore
+            if pid = 0u then
+                None
+            else
+                // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                let handle = WinAPI.OpenProcess(0x1000u, false, pid)
+                if handle = IntPtr.Zero then
+                    None
+                else
+                    try
+                        let buffer = StringBuilder(1024)
+                        let mutable size = buffer.Capacity
+                        if WinAPI.QueryFullProcessImageName(
+                               handle, 0, buffer, &size) then
+                            let path = buffer.ToString()
+                            Some(path.Split([| '\\'; '/' |])
+                                 |> Array.last)
+                        else
+                            None
+                    finally
+                        WinAPI.CloseHandle(handle) |> ignore
+    with e ->
+        Debug.WriteLine(
+            "excludedApps: process lookup failed: " + e.Message)
+        None
+
+// Process file name of the application under the cursor.
+let processNameUnderCursor (point: WinAPI.POINT): string option =
+    try
+        let hWnd = WinAPI.WindowFromPoint(point)
+        // GA_ROOT = 2: top-level window of the hierarchy.
+        let root =
+            if hWnd = IntPtr.Zero then
+                IntPtr.Zero
+            else
+                WinAPI.GetAncestor(hWnd, 2u)
+        processNameOfWindow(
+            if root <> IntPtr.Zero then root else hWnd)
+    with e ->
+        Debug.WriteLine(
+            "excludedApps: window lookup failed: " + e.Message)
+        None
+
+// Process file name of the foreground application.
+let foregroundProcessName (): string option =
+    try
+        processNameOfWindow(WinAPI.GetForegroundWindow())
+    with e ->
+        Debug.WriteLine(
+            "excludedApps: foreground lookup failed: " + e.Message)
+        None
+
+// True when a right-button press at the given cursor position
+// is over a window of an excluded application. Call only when
+// isAppExclusionEnabled. Never throws (hook callback).
+let isExcludedAppAtPoint (point: WinAPI.POINT): bool =
+    try
+        match processNameUnderCursor point with
+        | Some name ->
+            lock excludedAppsLock (fun () ->
+                excludedApps.ContainsKey(normalizeAppName name))
+        | None -> false
+    with e ->
+        Debug.WriteLine(
+            "excludedApps: check failed (" + e.Message
+            + "); treating as not excluded")
+        false
+
+// Most recent foreground application worth offering in the
+// tray menu ("add current app"). Opening the tray menu moves
+// the foreground to the shell, so Ctx samples the foreground
+// application on a timer and records it here; the shell
+// (explorer.exe) and W10Wheel itself are not recorded, so the
+// last real application the user was in stays available.
+let private lastForegroundLock = obj()
+let mutable private lastForegroundApp: string option = None
+
+let noteForegroundApp (name: string option): unit =
+    match name with
+    | Some n ->
+        let key = normalizeAppName n
+        if key <> "explorer"
+           && key <> normalizeAppName
+                  (Process.GetCurrentProcess().ProcessName) then
+            lock lastForegroundLock (fun () ->
+                lastForegroundApp <- Some n)
+    | None -> ()
+
+let getLastForegroundApp (): string option =
+    lock lastForegroundLock (fun () -> lastForegroundApp)

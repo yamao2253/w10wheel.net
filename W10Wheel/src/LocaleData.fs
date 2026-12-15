@@ -101,6 +101,10 @@ let private JapaneseMessage =
         "Devices", "デバイス";
         "No mouse devices found", "マウスデバイスが見つかりません";
         "(not connected)", "(未接続)";
+
+        "Apps", "アプリ";
+        "No excluded apps", "除外中のアプリはありません";
+        "Add current app", "現在のアプリを除外に追加";
         
         "Language", "言語";
         "English", "英語";

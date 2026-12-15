@@ -68,6 +68,12 @@
     // literal; the VID:PID is part of the key.
     [<Literal>]
     let deviceAliasPrefix = "deviceAlias."
+    // Phase 4: comma-separated process names, e.g.
+    // "BambuStudio.exe". Right-button presses over windows of
+    // these applications pass through without entering scroll
+    // mode, whatever device they came from.
+    [<Literal>]
+    let excludedApps = "excludedApps"
     
     // String
     [<Literal>]

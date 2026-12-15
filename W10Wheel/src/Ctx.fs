@@ -1273,6 +1273,14 @@ let private setDeviceOptionsOfProperty (): unit =
         Device.setExcludedDevices(
             prop.GetPropertyOption(DataID.excludedDevices))
 
+    // Phase 4: excludedApps=BambuStudio.exe[,name...] makes
+    // right-button presses over windows of those applications
+    // pass through without entering scroll mode, whatever
+    // device they came from. No Raw Input is needed for this,
+    // so it does not affect always-on registration.
+    Device.setExcludedApps(
+        prop.GetPropertyOption(DataID.excludedApps)) |> ignore
+
     // Phase 3: deviceAlias.<VID:PID>=<name> overrides the name
     // shown in the tray Devices submenu.
     Device.setDeviceAliases(
@@ -1569,7 +1577,7 @@ let private createDeviceMenuItem (device: Device.MenuDevice): ToolStripMenuItem 
     addClick item (fun _ ->
         // CheckOnClick has already toggled Checked at this point:
         // checked = enabled, unchecked = excluded.
-        applyDeviceExclusion device.VidPid (not item.Checked))
+        applyDeviceExclusion device.VidPid (not item.Checked)) |> ignore
     item
 
 let private createDeviceMenu () =
@@ -1592,6 +1600,90 @@ let private createDeviceMenu () =
             Debug.WriteLine("device menu failed: " + e.Message))
     menu
 
+// Phase 4: per-application exclusion from the tray menu. The
+// submenu lists the currently excluded applications with the
+// same check semantics as the Devices submenu (checked =
+// enabled for scroll mode, unchecked = excluded), so listed
+// apps start unchecked and checking one removes it from
+// excludedApps. "Add current app" adds the application that
+// was in the foreground most recently (sampled on a timer in
+// setSystemTray, because opening the tray menu itself moves
+// the foreground to the shell). Changes apply immediately and
+// are saved to the current properties file, like Devices.
+let private saveExcludedApps (): unit =
+    try
+        storeProperties()
+        match Device.excludedAppsPropertyValue () with
+        | Some value -> prop.[DataID.excludedApps] <- value
+        | None -> prop.RemoveProperty(DataID.excludedApps)
+        prop.Store(getSelectedPropertiesPath())
+    with e ->
+        Debug.WriteLine("saveExcludedApps failed: " + e.Message)
+
+let private applyAppExclusion (name: string) (excluded: bool): unit =
+    try
+        Device.setAppExcluded name excluded |> ignore
+        saveExcludedApps()
+    with e ->
+        Debug.WriteLine("applyAppExclusion failed: " + e.Message)
+
+let private createAppMenu () =
+    let menu = createMenuItem_NonID "Apps"
+    let items = menu.DropDownItems
+    menu.DropDownOpening.Add(fun _ ->
+        try
+            items.Clear()
+            let excludedApps = Device.getExcludedApps ()
+            match excludedApps with
+            | [] ->
+                let item =
+                    createMenuItem_NonID "No excluded apps"
+                item.Enabled <- false
+                items.Add(item) |> ignore
+            | names ->
+                names
+                |> List.iter (fun name ->
+                    let item = new ToolStripMenuItem(name)
+                    // Tag must be a string for resetMenuText;
+                    // process names have no translation entry.
+                    item.Tag <- name
+                    item.CheckOnClick <- true
+                    item.Checked <- false
+                    addClick item (fun _ ->
+                        // Checked now means enabled again:
+                        // remove the app from excludedApps.
+                        applyAppExclusion name (not item.Checked)) |> ignore
+                    items.Add(item) |> ignore)
+            items.Add(new ToolStripSeparator()) |> ignore
+            let current = Device.getLastForegroundApp ()
+            let alreadyExcluded =
+                match current with
+                | Some name ->
+                    excludedApps
+                    |> List.exists (fun excluded ->
+                        String.Equals(
+                            excluded, name,
+                            StringComparison.OrdinalIgnoreCase))
+                | None -> false
+            let addText =
+                match current with
+                | Some name ->
+                    sprintf "%s: %s"
+                        (convLang "Add current app") name
+                | None -> convLang "Add current app"
+            let addItem = new ToolStripMenuItem(addText)
+            addItem.Tag <- addText
+            addItem.Enabled <-
+                current.IsSome && not alreadyExcluded
+            addClick addItem (fun _ ->
+                match current with
+                | Some name -> applyAppExclusion name true
+                | None -> ()) |> ignore
+            items.Add(addItem) |> ignore
+        with e ->
+            Debug.WriteLine("app menu failed: " + e.Message))
+    menu
+
 let private createContextMenuStrip (): ContextMenuStrip =
     let menu = new ContextMenuStrip()
     let add = fun (item: ToolStripMenuItem) -> menu.Items.Add(item) |> ignore
@@ -1608,6 +1700,7 @@ let private createContextMenuStrip (): ContextMenuStrip =
 
     add (createPropertiesMenu())
     add (createDeviceMenu())
+    add (createAppMenu())
     addSeparator menu.Items
     
     add (createCursorChangeMenuItem())
@@ -1627,7 +1720,23 @@ let private createContextMenuStrip (): ContextMenuStrip =
 
 let mutable private contextMenu: ContextMenuStrip = null
 
+// Phase 4: sample the foreground application once a second so
+// the Apps submenu can offer "add current app" even though
+// opening the tray menu moves the foreground to the shell.
+// Device.noteForegroundApp ignores the shell and W10Wheel
+// itself, keeping the last real application available.
+let private foregroundTimer = new System.Windows.Forms.Timer()
+
 let setSystemTray (): unit =
+    foregroundTimer.Interval <- 1000
+    foregroundTimer.Tick.Add(fun _ ->
+        try
+            Device.noteForegroundApp(
+                Device.foregroundProcessName ())
+        with e ->
+            Debug.WriteLine(
+                "foreground sampling failed: " + e.Message))
+    foregroundTimer.Start()
     let ni = notifyIcon
     ni.Icon <- getTrayIcon false
     ni.Text <- getTrayText false

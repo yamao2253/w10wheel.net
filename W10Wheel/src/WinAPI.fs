@@ -438,3 +438,12 @@ extern uint32 CM_Get_Parent([<Out>] uint32& pdnDevInst,
 extern uint32 CM_Get_Device_ID(uint32 dnDevInst,
     [<Out>] System.Text.StringBuilder buffer, int32 bufferLen,
     uint32 ulFlags)
+
+// Phase 4: per-application exclusion. Plain signatures only, no
+// structs (POINT already exists and is a proper [<Struct>]).
+// WindowFromPoint (declared above) finds the window under the
+// cursor at the time of the right-button press; GetAncestor
+// (GA_ROOT) walks up to the top-level window so child controls
+// do not hide the application.
+[<DllImport("user32.dll")>]
+extern nativeint GetAncestor(nativeint hWnd, uint32 gaFlags)

@@ -60,11 +60,13 @@ let private isInjected (info: HookInfo): bool =
 let private isExcludedPress (info: HookInfo): bool =
     try
         not (isInjected info)
-        && Device.isExclusionEnabled()
-        && Device.isExcludedRightDown info.time
+        && ((Device.isAppExclusionEnabled()
+             && Device.isExcludedAppAtPoint info.pt)
+            || (Device.isExclusionEnabled()
+                && Device.isExcludedRightDown info.time))
     with e ->
         Debug.WriteLine(
-            "excludedDevices: check failed (" + e.Message
+            "exclusion: check failed (" + e.Message
             + "); treating as not excluded")
         false
 
