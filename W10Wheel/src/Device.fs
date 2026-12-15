@@ -413,3 +413,345 @@ let recordRawInput (messageTime: uint32) (ri: WinAPI.RAWINPUT) =
             if hasButtons || isMeasurementEnabled() then
                 addEvent ev
             writeLog (formatEvent ev)
+
+// ---------- Phase 3: device menu support ----------
+//
+// The tray "Devices" submenu lists connected mouse devices and
+// toggles their VID:PID in the excluded set. Exclusion stays
+// VID:PID based (Phase 2), so several physical devices sharing a
+// VID:PID appear as one menu entry with a count, and toggling it
+// affects all of them, exactly as the properties file would.
+//
+// Display names are resolved in this priority order:
+//   1. user alias from a deviceAlias.<VID:PID> property
+//   2. USB product string via HidD_GetProductString
+//   3. registry FriendlyName/DeviceDesc of the HID collection
+//      node (instance id HID\VID_..&PID_..&MI_..&Col01\<instance>
+//      derived from the Raw Input device name)
+//   4. registry name of a USB parent node, found by walking up
+//      the device tree with CfgMgr32 CM_Get_Parent
+//   5. the VID:PID itself
+// Generic class names ("HID-compliant mouse" and friends) count
+// as "no name" at every step: the first version of this menu
+// showed them for all four devices on the real machine, which
+// distinguished nothing. DeviceDesc is often an indirect string
+// "@input.inf,%HID.SvcDesc%;HID-compliant mouse"; only the part
+// after the semicolon is considered. All name lookup is
+// best-effort: any failure falls back to VID:PID and never
+// throws into the menu code.
+
+type MenuDevice =
+    { VidPid: string        // normalized "VID:PID", upper case
+      DisplayName: string   // product name if found, else VidPid
+      Excluded: bool
+      ConnectedCount: int } // 0 = in excludedDevices but not connected
+
+let getExcludedVidPids (): Set<string> =
+    lock excludedLock (fun () -> excludedVidPids)
+
+// Toggle one VID:PID in the excluded set. Returns the new number
+// of excluded devices, so the caller can enable always-on Raw
+// Input registration while any exclusion is configured.
+let setDeviceExcluded (vidPid: string) (excluded: bool): int =
+    lock excludedLock (fun () ->
+        excludedVidPids <-
+            if excluded then
+                excludedVidPids.Add(vidPid)
+            else
+                excludedVidPids.Remove(vidPid)
+        excludedVidPids.Count)
+
+// Current excluded set as an excludedDevices property value,
+// sorted for a stable file. None when nothing is excluded, so
+// the caller can remove the key instead of writing an empty one
+// (an empty value would not parse back as a property line).
+let excludedDevicesPropertyValue (): string option =
+    let current = getExcludedVidPids ()
+    if current.IsEmpty then
+        None
+    else
+        Some(String.Join(",", current |> Set.toArray |> Array.sort))
+
+// ---------- display names ----------
+
+// Class-driver names that say nothing about which physical
+// device this is. Compared case-insensitively; anything
+// starting with "hid-compliant" or containing the Japanese
+// equivalent is also treated as generic.
+let private genericDeviceNames =
+    Set.ofList
+        [ "hid-compliant mouse"
+          "hid-compliant device"
+          "hid-compliant consumer control device"
+          "hid-compliant system controller"
+          "usb input device"
+          "usb composite device"
+          "usb device"
+          "generic usb hub"
+          "usb root hub"
+          "mouse"
+          // Japanese Windows localizations of the above
+          "hid 準拠マウス"
+          "hid 準拠デバイス"
+          "usb 入力デバイス"
+          "usb 複合デバイス"
+          "汎用 usb ハブ"
+          "usb ルート ハブ" ]
+
+let private usableDeviceName (name: string option): string option =
+    match name with
+    | Some s ->
+        let text = s.Trim()
+        let lower = text.ToLowerInvariant()
+        if text = ""
+           || genericDeviceNames.Contains(lower)
+           || lower.StartsWith("hid-compliant")
+           || lower.Contains("準拠") then
+            None
+        else
+            Some text
+    | None -> None
+
+// User aliases from deviceAlias.<VID:PID> properties, e.g.
+// deviceAlias.046D:C539=Logitech mouse. An alias always wins
+// over any name found from the device itself.
+let private aliasLock = obj()
+let mutable private deviceAliases: Map<string, string> = Map.empty
+
+// Called from Ctx.loadProperties with the suffix/value pairs of
+// the deviceAlias.* properties. The suffix is parsed leniently
+// (first two 4-digit hex groups), like excludedDevices, so
+// "046D:C539", "046d-c539" and "VID_046D&PID_C539" all work.
+let setDeviceAliases (entries: (string * string) list): unit =
+    try
+        let hex4 =
+            System.Text.RegularExpressions.Regex("[0-9A-Fa-f]{4}")
+        let parsed =
+            entries
+            |> List.choose (fun (suffix, value) ->
+                let alias = value.Trim()
+                let ms = hex4.Matches(suffix)
+                if alias <> "" && ms.Count >= 2 then
+                    Some(normalizeVidPid ms.[0].Value ms.[1].Value,
+                         alias)
+                else
+                    Debug.WriteLine(
+                        "deviceAlias: ignoring '" + suffix + "'")
+                    None)
+            |> Map.ofList
+        lock aliasLock (fun () -> deviceAliases <- parsed)
+    with e ->
+        Debug.WriteLine("setDeviceAliases failed: " + e.Message)
+
+let private aliasOf (vidPid: string): string option =
+    lock aliasLock (fun () -> deviceAliases.TryFind(vidPid))
+
+let private parseDeviceDesc (desc: string): string option =
+    // "@input.inf,%HID.SvcDesc%;HID-compliant mouse" -> the part
+    // after the last semicolon. A plain description has none.
+    let text =
+        match desc.LastIndexOf(';') with
+        | -1 -> desc.Trim()
+        | i -> desc.Substring(i + 1).Trim()
+    if text = "" || text.StartsWith("@") then None else Some text
+
+let private instanceIdOfDeviceName (deviceName: string): string option =
+    // \\?\HID#VID_..&PID_..&MI_..&Col01#<instance>#{guid}
+    //   -> HID\VID_..&PID_..&MI_..&Col01\<instance>
+    let trimmed =
+        if deviceName.StartsWith(@"\\?\") then
+            deviceName.Substring(4)
+        else
+            deviceName
+    match trimmed.Split('#') with
+    | [| enumerator; hardwareId; instance; _ |] ->
+        Some(enumerator + "\\" + hardwareId + "\\" + instance)
+    | _ -> None
+
+// FriendlyName (vendor product name) or DeviceDesc from the
+// registry Enum key of one device instance.
+let private readEnumDeviceName (instanceId: string): string option =
+    try
+        use key =
+            Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Enum\" + instanceId)
+        if isNull key then
+            None
+        else
+            let value name =
+                match key.GetValue(name) with
+                | :? string as s -> parseDeviceDesc s
+                | _ -> None
+            match value "FriendlyName" with
+            | Some _ as friendly -> friendly
+            | None -> value "DeviceDesc"
+    with e ->
+        Debug.WriteLine("registry device name failed: " + e.Message)
+        None
+
+// Walk up the device tree (HID collection -> USB interface ->
+// USB composite device) looking for a non-generic registry
+// name. CfgMgr32 is used only to find parent instance ids; the
+// names themselves still come from the registry, so the only
+// P/Invoke surface is three plain signatures with no structs.
+let private parentDeviceName (instanceId: string): string option =
+    try
+        let mutable devInst = 0u
+        if WinAPI.CM_Locate_DevNode(&devInst, instanceId, 0u) <> 0u then
+            None
+        else
+            let rec loop depth current =
+                if depth <= 0 then
+                    None
+                else
+                    let mutable parent = 0u
+                    if WinAPI.CM_Get_Parent(&parent, current, 0u) <> 0u then
+                        None
+                    else
+                        let buffer = StringBuilder(512)
+                        let name =
+                            if WinAPI.CM_Get_Device_ID(
+                                   parent, buffer, buffer.Capacity, 0u) = 0u then
+                                readEnumDeviceName (buffer.ToString())
+                                |> usableDeviceName
+                            else
+                                None
+                        match name with
+                        | Some _ -> name
+                        | None -> loop (depth - 1) parent
+            loop 4 devInst
+    with e ->
+        Debug.WriteLine("parent device name failed: " + e.Message)
+        None
+
+// USB string descriptors via HidD. The HID collection is opened
+// with zero access rights, which is enough for the string
+// queries and does not disturb the system mouse stack. The
+// product string is device-level (iProduct), so it names the
+// physical product even for one collection of a composite
+// device. The manufacturer string is prefixed when the product
+// string does not already contain it (e.g. a Logitech receiver
+// reporting just "USB Receiver").
+let private hidProductName (deviceName: string): string option =
+    try
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING
+        let handle =
+            WinAPI.CreateFile(deviceName, 0u, 0x00000003u,
+                              IntPtr.Zero, 3u, 0u, IntPtr.Zero)
+        if handle = IntPtr.Zero || handle = IntPtr(-1) then
+            None
+        else
+            try
+                let readString query =
+                    let buffer = StringBuilder(256)
+                    // HidD buffer length is in bytes, not chars.
+                    if query handle buffer
+                           (uint32 (buffer.Capacity * 2)) then
+                        let text = buffer.ToString().Trim()
+                        if text = "" then None else Some text
+                    else
+                        None
+                let product =
+                    readString (fun h b n ->
+                        WinAPI.HidD_GetProductString(h, b, n))
+                    |> usableDeviceName
+                let manufacturer =
+                    readString (fun h b n ->
+                        WinAPI.HidD_GetManufacturerString(h, b, n))
+                    |> usableDeviceName
+                match product, manufacturer with
+                | Some p, Some m ->
+                    if p.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0 then
+                        Some p
+                    else
+                        Some(m + " " + p)
+                | Some p, None -> Some p
+                | None, _ -> None
+            finally
+                try
+                    WinAPI.CloseHandle(handle) |> ignore
+                with _ -> ()
+    with e ->
+        Debug.WriteLine("HidD product name failed: " + e.Message)
+        None
+
+let private friendlyNameCache = Dictionary<string, string option>()
+let private friendlyNameCacheLock = obj()
+
+let private resolveDeviceDisplayName (deviceName: string): string option =
+    match hidProductName deviceName with
+    | Some _ as found -> found
+    | None ->
+        match instanceIdOfDeviceName deviceName with
+        | Some instanceId ->
+            match readEnumDeviceName instanceId |> usableDeviceName with
+            | Some _ as found -> found
+            | None -> parentDeviceName instanceId
+        | None -> None
+
+// Cached per Raw Input device name. Aliases are not cached
+// here; they are applied in listMenuDevices so that editing
+// the properties file and reloading takes effect immediately.
+let private friendlyNameOf (deviceName: string): string option =
+    lock friendlyNameCacheLock (fun () ->
+        match friendlyNameCache.TryGetValue(deviceName) with
+        | true, cached -> cached
+        | _ ->
+            let found =
+                try
+                    resolveDeviceDisplayName deviceName
+                with e ->
+                    Debug.WriteLine(
+                        "device display name failed: " + e.Message)
+                    None
+            friendlyNameCache.[deviceName] <- found
+            found)
+
+// Connected mouse devices grouped by VID:PID, plus any excluded
+// VID:PID that is not currently connected (so a stale exclusion
+// can still be removed from the menu). Sorted by display name,
+// connected devices first. Never throws: on any failure the
+// caller gets an empty list and shows a placeholder entry.
+let listMenuDevices (): MenuDevice list =
+    try
+        let excluded = getExcludedVidPids ()
+        let connected =
+            enumerateDevices ()
+            |> List.filter (fun (_, dwType, _) -> dwType = RIM_TYPEMOUSE)
+            |> List.choose (fun (_, _, name) ->
+                name
+                |> Option.bind (fun n ->
+                    match vidPidOfName n with
+                    | Some v, Some p -> Some(normalizeVidPid v p, n)
+                    | _ -> None))
+            |> List.groupBy fst
+            |> List.map (fun (vidPid, entries) ->
+                let displayName =
+                    match aliasOf vidPid with
+                    | Some alias -> alias
+                    | None ->
+                        entries
+                        |> List.tryPick (fun (_, n) -> friendlyNameOf n)
+                        |> Option.defaultValue vidPid
+                { VidPid = vidPid
+                  DisplayName = displayName
+                  Excluded = excluded.Contains(vidPid)
+                  ConnectedCount = entries.Length })
+        let connectedIds =
+            connected |> List.map (fun d -> d.VidPid) |> Set.ofList
+        let notConnected =
+            excluded
+            |> Set.filter (fun vidPid ->
+                not (connectedIds.Contains(vidPid)))
+            |> Set.toList
+            |> List.map (fun vidPid ->
+                { VidPid = vidPid
+                  DisplayName =
+                    aliasOf vidPid |> Option.defaultValue vidPid
+                  Excluded = true
+                  ConnectedCount = 0 })
+        (connected |> List.sortBy (fun d -> d.DisplayName))
+        @ (notConnected |> List.sortBy (fun d -> d.VidPid))
+    with e ->
+        Debug.WriteLine("listMenuDevices failed: " + e.Message)
+        []

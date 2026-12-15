@@ -400,3 +400,41 @@ extern nativeint GetForegroundWindow()
 
 [<DllImport("user32.dll", SetLastError = true)>]
 extern [<MarshalAs(UnmanagedType.Bool)>] bool GetCursorPos(POINT& lpPoint);
+
+// Phase 3 name improvement: resolve a real product name for a
+// mouse device. Two sources, both with plain signatures and no
+// structs whose layout could be gotten wrong:
+//  - HidD_GetProductString / HidD_GetManufacturerString read the
+//    USB string descriptors (iProduct / iManufacturer) through a
+//    zero-access handle on the HID device path.
+//  - CfgMgr32 CM_Get_Parent walks from the HID collection node up
+//    to its USB parent nodes, whose registry Enum keys often carry
+//    the vendor product name (the collection node itself usually
+//    only has the generic "HID-compliant mouse").
+[<DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)>]
+extern nativeint CreateFile(string lpFileName, uint32 dwDesiredAccess,
+    uint32 dwShareMode, nativeint lpSecurityAttributes,
+    uint32 dwCreationDisposition, uint32 dwFlagsAndAttributes,
+    nativeint hTemplateFile)
+
+[<DllImport("hid.dll", CharSet = CharSet.Unicode)>]
+extern bool HidD_GetProductString(nativeint hidDeviceObject,
+    [<Out>] System.Text.StringBuilder buffer, uint32 bufferLength)
+
+[<DllImport("hid.dll", CharSet = CharSet.Unicode)>]
+extern bool HidD_GetManufacturerString(nativeint hidDeviceObject,
+    [<Out>] System.Text.StringBuilder buffer, uint32 bufferLength)
+
+// CfgMgr32 functions return CONFIGRET; CR_SUCCESS = 0.
+[<DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)>]
+extern uint32 CM_Locate_DevNode([<Out>] uint32& pdnDevInst,
+    string pDeviceID, uint32 ulFlags)
+
+[<DllImport("cfgmgr32.dll")>]
+extern uint32 CM_Get_Parent([<Out>] uint32& pdnDevInst,
+    uint32 dnDevInst, uint32 ulFlags)
+
+[<DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)>]
+extern uint32 CM_Get_Device_ID(uint32 dnDevInst,
+    [<Out>] System.Text.StringBuilder buffer, int32 bufferLen,
+    uint32 ulFlags)

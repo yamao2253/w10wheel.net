@@ -1273,6 +1273,13 @@ let private setDeviceOptionsOfProperty (): unit =
         Device.setExcludedDevices(
             prop.GetPropertyOption(DataID.excludedDevices))
 
+    // Phase 3: deviceAlias.<VID:PID>=<name> overrides the name
+    // shown in the tray Devices submenu.
+    Device.setDeviceAliases(
+        prop.GetPropertiesWithPrefix(DataID.deviceAliasPrefix)
+        |> List.map (fun (key, value) ->
+            (key.Substring(DataID.deviceAliasPrefix.Length), value)))
+
     let alwaysRequested =
         match prop.GetPropertyOption(DataID.deviceAlwaysRawInput) with
         | Some v ->
@@ -1495,6 +1502,96 @@ let private createPropertiesMenu () =
 
     menu
 
+// Phase 3: per-device selection from the tray menu. Checked means
+// the device is enabled for scroll mode; unchecking adds its
+// VID:PID to excludedDevices. This matches the other boolean
+// menu items (checked = feature on) and reads naturally as
+// "use this device". The list is rebuilt every time the submenu
+// opens, so plugging/unplugging is reflected without a restart,
+// and toggling applies immediately and is saved to the current
+// properties file.
+let private saveExcludedDevices (): unit =
+    try
+        // Sync the known keys first (as the Save menu item does),
+        // then write the whole property set including
+        // excludedDevices. storeProperties alone would skip the
+        // write when it sees no change in the keys it knows.
+        storeProperties()
+        match Device.excludedDevicesPropertyValue () with
+        | Some value -> prop.[DataID.excludedDevices] <- value
+        | None -> prop.RemoveProperty(DataID.excludedDevices)
+        prop.Store(getSelectedPropertiesPath())
+    with e ->
+        Debug.WriteLine("saveExcludedDevices failed: " + e.Message)
+
+let private applyDeviceExclusion (vidPid: string) (excluded: bool): unit =
+    try
+        let excludedCount = Device.setDeviceExcluded vidPid excluded
+        // Exclusion needs Raw Input events before scroll mode
+        // starts, so keep always-on registration enabled while
+        // any device is excluded (same rule as loadProperties).
+        let alwaysRequested =
+            match prop.GetPropertyOption(DataID.deviceAlwaysRawInput) with
+            | Some v ->
+                try Boolean.Parse v
+                with _ -> false
+            | None -> false
+        RawInput.setAlwaysRegistrationEnabled(
+            alwaysRequested || excludedCount > 0)
+        saveExcludedDevices()
+    with e ->
+        Debug.WriteLine("applyDeviceExclusion failed: " + e.Message)
+
+let private createDeviceMenuItem (device: Device.MenuDevice): ToolStripMenuItem =
+    let text =
+        let baseText =
+            if device.DisplayName = device.VidPid then
+                device.VidPid
+            else
+                sprintf "%s (%s)" device.DisplayName device.VidPid
+        let withCount =
+            if device.ConnectedCount > 1 then
+                sprintf "%s x%d" baseText device.ConnectedCount
+            else
+                baseText
+        if device.ConnectedCount = 0 then
+            sprintf "%s %s" withCount (convLang "(not connected)")
+        else
+            withCount
+    let item = new ToolStripMenuItem(text)
+    // resetMenuText walks every item and expects a string Tag;
+    // the device label has no translation entry, so convLang
+    // returns it unchanged on a language switch. The list is
+    // rebuilt on open anyway.
+    item.Tag <- text
+    item.CheckOnClick <- true
+    item.Checked <- not device.Excluded
+    addClick item (fun _ ->
+        // CheckOnClick has already toggled Checked at this point:
+        // checked = enabled, unchecked = excluded.
+        applyDeviceExclusion device.VidPid (not item.Checked))
+    item
+
+let private createDeviceMenu () =
+    let menu = createMenuItem_NonID "Devices"
+    let items = menu.DropDownItems
+    menu.DropDownOpening.Add(fun _ ->
+        try
+            items.Clear()
+            match Device.listMenuDevices () with
+            | [] ->
+                let item =
+                    createMenuItem_NonID "No mouse devices found"
+                item.Enabled <- false
+                items.Add(item) |> ignore
+            | devices ->
+                devices
+                |> List.iter (fun device ->
+                    items.Add(createDeviceMenuItem device) |> ignore)
+        with e ->
+            Debug.WriteLine("device menu failed: " + e.Message))
+    menu
+
 let private createContextMenuStrip (): ContextMenuStrip =
     let menu = new ContextMenuStrip()
     let add = fun (item: ToolStripMenuItem) -> menu.Items.Add(item) |> ignore
@@ -1510,6 +1607,7 @@ let private createContextMenuStrip (): ContextMenuStrip =
     addSeparator menu.Items
 
     add (createPropertiesMenu())
+    add (createDeviceMenu())
     addSeparator menu.Items
     
     add (createCursorChangeMenuItem())

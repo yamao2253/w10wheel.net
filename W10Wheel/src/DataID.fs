@@ -62,6 +62,12 @@
     // entering scroll mode. Properties-file only, no menu.
     [<Literal>]
     let excludedDevices = "excludedDevices"
+    // Phase 3: deviceAlias.<VID:PID>=<display name> overrides the
+    // name shown in the tray Devices submenu, e.g.
+    // deviceAlias.046D:C539=Logitech mouse. Only the prefix is a
+    // literal; the VID:PID is part of the key.
+    [<Literal>]
+    let deviceAliasPrefix = "deviceAlias."
     
     // String
     [<Literal>]

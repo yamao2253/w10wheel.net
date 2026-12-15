@@ -11,7 +11,10 @@ open System.Collections.Generic
 open System.Diagnostics
 open System.Text.RegularExpressions
 
-let private propLineRegex = new Regex("^\s*\S+\s*=\s*\S+\s*$")
+// The value may contain spaces and further '=' characters
+// (deviceAlias.<VID:PID>=Logitech mouse); getKeyValue splits
+// on the first '=' only. A '#' still starts a comment.
+let private propLineRegex = new Regex("^\s*\S+\s*=\s*\S.*$")
 
 type Properties() =
     let sdict = SortedDictionary<string, string>()
@@ -25,9 +28,9 @@ type Properties() =
     let isPropLine l = propLineRegex.Match(l).Success
 
     let getKeyValue (l:string) =
-        match l.Split('=') |> trims with
-        | [|k; v|] -> (k, v)
-        | _ -> invalidArg "l" "Invalid property line"
+        match l.IndexOf('=') with
+        | -1 -> invalidArg "l" "Invalid property line"
+        | i -> (l.Substring(0, i).Trim(), l.Substring(i + 1).Trim())
 
     let setDict (k, v) =
         Debug.WriteLine(sprintf "Load property: %s = %s" k v)
@@ -61,6 +64,18 @@ type Properties() =
 
     member self.SetProperty (key:string, value:string): unit =
         sdict.[key] <- value
+
+    member self.RemoveProperty (key:string): unit =
+        sdict.Remove(key) |> ignore
+
+    // All key/value pairs whose key starts with the prefix,
+    // e.g. deviceAlias.046D:C539. Used for per-device aliases,
+    // where the VID:PID is part of the key.
+    member self.GetPropertiesWithPrefix (prefix:string): (string * string) list =
+        sdict
+        |> Seq.filter (fun kv -> kv.Key.StartsWith(prefix))
+        |> Seq.map (fun kv -> (kv.Key, kv.Value))
+        |> Seq.toList
 
     member self.Item
         with get key = self.GetProperty key

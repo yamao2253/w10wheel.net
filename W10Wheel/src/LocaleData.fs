@@ -97,6 +97,10 @@ let private JapaneseMessage =
         "Reverse Scroll (Flip)", "垂直スクロール反転";
         "Swap Scroll (V.H)", "垂直/水平スクロール入れ替え";
         "Pass Mode", "制御停止";
+
+        "Devices", "デバイス";
+        "No mouse devices found", "マウスデバイスが見つかりません";
+        "(not connected)", "(未接続)";
         
         "Language", "言語";
         "English", "英語";
