@@ -1248,6 +1248,44 @@ let private setNumberOfProperty (name:string) (low:int) (up:int) =
         | :? FormatException -> Debug.WriteLine("Parse error: " + name)
         | :? ArgumentException -> Debug.WriteLine("Match error: " + name)
 
+let private setDeviceOptionsOfProperty (): unit =
+    // Per-device selection groundwork (Phase 0/1). These two keys are
+    // properties-file only and intentionally have no tray menu items,
+    // so they are not part of BooleanNames; unknown keys are still
+    // preserved by Properties.Store because it writes the whole file.
+    match prop.GetPropertyOption(DataID.deviceMeasurementLog) with
+    | Some v ->
+        try
+            Device.setMeasurementEnabled(Boolean.Parse v)
+        with e -> Debug.WriteLine("deviceMeasurementLog: " + e.Message)
+    | None -> Device.setMeasurementEnabled(false)
+
+    // Phase 2: excludedDevices=VID:PID[,VID:PID...] makes
+    // right-button presses from those devices pass through
+    // without entering scroll mode. Exclusion needs Raw Input
+    // events before scroll mode starts, so configuring any
+    // excluded device also enables always-on registration,
+    // regardless of deviceAlwaysRawInput. With neither key set,
+    // always-on registration is turned off, which is a no-op in
+    // the default state (nothing registered yet, or scroll mode
+    // holding its own registration).
+    let excludedCount =
+        Device.setExcludedDevices(
+            prop.GetPropertyOption(DataID.excludedDevices))
+
+    let alwaysRequested =
+        match prop.GetPropertyOption(DataID.deviceAlwaysRawInput) with
+        | Some v ->
+            try
+                Boolean.Parse v
+            with e ->
+                Debug.WriteLine("deviceAlwaysRawInput: " + e.Message)
+                false
+        | None -> false
+
+    RawInput.setAlwaysRegistrationEnabled(
+        alwaysRequested || excludedCount > 0)
+
 let private getSelectedPropertiesPath () =
     Properties.getPath (getSelectedProperties())
 
@@ -1279,6 +1317,7 @@ let loadProperties (update:bool): unit =
         setUILanguageOfProperty()
 
         BooleanNames |> Array.iter (fun n -> setBooleanOfProperty n)
+        setDeviceOptionsOfProperty()
         WinHook.setOrUnsetKeyboardHook (Volatile.Read(keyboardHook))
 
         Debug.WriteLine("setNumberOfProperties")

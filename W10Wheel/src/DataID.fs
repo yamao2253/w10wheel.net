@@ -52,6 +52,16 @@
     let passMode = "passMode"
     [<Literal>]
     let excludeAvast = "excludeAvast"
+    // Per-device selection groundwork (properties-file only, no menu)
+    [<Literal>]
+    let deviceMeasurementLog = "deviceMeasurementLog"
+    [<Literal>]
+    let deviceAlwaysRawInput = "deviceAlwaysRawInput"
+    // Phase 2: comma-separated VID:PID list, e.g. "046D:C539".
+    // Right-button presses from these devices pass through without
+    // entering scroll mode. Properties-file only, no menu.
+    [<Literal>]
+    let excludedDevices = "excludedDevices"
     
     // String
     [<Literal>]

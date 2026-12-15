@@ -188,6 +188,45 @@ extern void mouse_event(int32 dwFlags, int32 dx, int32 dy, int32 dwData, unative
 [<DllImport("user32.dll", SetLastError = false)>]
 extern nativeint GetMessageExtraInfo()
 
+// Returns the time of the message currently being processed (same value
+// base as MSLLHOOKSTRUCT.time). Declared as uint32 to keep the raw bits.
+[<DllImport("user32.dll", SetLastError = false)>]
+extern uint32 GetMessageTime()
+
+// Phase 2: message pumping for Raw Input matching. The hook and
+// the Raw Input message window live on the same (main) thread, so
+// waiting inside the hook callback without pumping would starve
+// the very WM_INPUT being waited for. Only WM_INPUT messages are
+// pumped, which keeps other input from re-entering the hook.
+// MSG must be a struct, not a class: without [<Struct>] this is a
+// reference type, Unchecked.defaultof<MSG> is null, and passing
+// &msg to PeekMessage hands the native side the address of the
+// managed reference slot instead of a 48-byte MSG buffer, which
+// corrupts the stack and kills the process on the first queued
+// WM_INPUT (observed 2026-12-16: crash on right-button press with
+// excludedDevices configured). lPrivate is the trailing field of
+// the native MSG; including it makes the size exactly 48 bytes
+// on 64-bit, matching what PeekMessage writes.
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type MSG =
+    val hwnd     : nativeint
+    val message  : uint32
+    val wParam   : nativeint
+    val lParam   : nativeint
+    val time     : uint32
+    val pt       : POINT
+    val lPrivate : uint32
+
+[<DllImport("user32.dll", SetLastError = false)>]
+extern bool PeekMessage([<Out>] MSG& lpMsg, nativeint hWnd,
+    uint32 wMsgFilterMin, uint32 wMsgFilterMax, uint32 wRemoveMsg)
+
+[<DllImport("user32.dll", SetLastError = false)>]
+extern bool TranslateMessage(MSG& lpMsg)
+
+[<DllImport("user32.dll", SetLastError = false)>]
+extern nativeint DispatchMessage(MSG& lpMsg)
+
 module VKey =
     let VK_SHIFT = 0x10
     let VK_CONTROL = 0x11
@@ -251,6 +290,22 @@ module RawInput =
     let HID_USAGE_GENERIC_MOUSE = 0x02us
     let RIDEV_INPUTSINK = 0x00000100u
     let RIDEV_REMOVE = 0x00000001u
+    // GetRawInputDeviceInfo commands
+    let RIDI_DEVICENAME = 0x20000007u
+    let RIDI_DEVICEINFO = 0x2000000bu
+    // RAWMOUSE.usButtonFlags bits
+    let RI_MOUSE_LEFT_BUTTON_DOWN = 0x0001us
+    let RI_MOUSE_LEFT_BUTTON_UP = 0x0002us
+    let RI_MOUSE_RIGHT_BUTTON_DOWN = 0x0004us
+    let RI_MOUSE_RIGHT_BUTTON_UP = 0x0008us
+    let RI_MOUSE_MIDDLE_BUTTON_DOWN = 0x0010us
+    let RI_MOUSE_MIDDLE_BUTTON_UP = 0x0020us
+    let RI_MOUSE_BUTTON_4_DOWN = 0x0040us
+    let RI_MOUSE_BUTTON_4_UP = 0x0080us
+    let RI_MOUSE_BUTTON_5_DOWN = 0x0100us
+    let RI_MOUSE_BUTTON_5_UP = 0x0200us
+    let RI_MOUSE_WHEEL = 0x0400us
+    let RI_MOUSE_HWHEEL = 0x0800us
 
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type RAWINPUTDEVICE =
@@ -268,9 +323,22 @@ type RAWINPUTHEADER =
     val hDevice : nativeint
     val wParam  : nativeint
 
+// Native RAWMOUSE layout (WinUser.h):
+//   USHORT usFlags;            // offset 0
+//   union { ULONG ulButtons;   // offset 4 (4-byte aligned)
+//           struct { USHORT usButtonFlags;   // offset 4
+//                    USHORT usButtonData; }; }; // offset 6
+//   ULONG ulRawButtons;        // offset 8
+//   LONG lLastX; LONG lLastY; ULONG ulExtraInformation;
+// The padding field below is required: without it usButtonFlags
+// would be read from offset 2 (the padding) and always be zero.
+// Confirmed on a real machine in Phase 0 measurement (2026-12-16):
+// buttonFlags was 0 in every Raw Input event while lLastX/lLastY
+// were read correctly.
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type RAWMOUSE =
     val usFlags            : uint16
+    val usReservedPadding  : uint16
     val usButtonFlags      : uint16
     val usButtonData       : uint16
     val ulRawButtons       : uint32
@@ -283,11 +351,28 @@ type RAWINPUT =
     val header : RAWINPUTHEADER
     val mouse  : RAWMOUSE
 
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type RAWINPUTDEVICELIST =
+    val hDevice : nativeint
+    val dwType  : uint32
+
+    new (h, t) = {hDevice = h; dwType = t}
+
 [<DllImport("user32.dll", SetLastError = true)>]
 extern bool RegisterRawInputDevices([<MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0s); In>]RAWINPUTDEVICE[] pRawInputDevices, [<In>]uint32 uiNumDevices, [<In>]uint32 cbSize)
 
 [<DllImport("user32.dll", SetLastError = true)>]
 extern uint32 GetRawInputData([<In>]nativeint hRawInput, [<In>]uint32 uiCommand, [<Out>]nativeint pData, [<In; Out>]uint32& pcbSize, [<In>]uint32 cbSizeHeader)
+
+// GetRawInputDeviceInfo: with RIDI_DEVICENAME, call once with a null
+// buffer to get the required size in pcbSize, then again with a
+// StringBuilder of that capacity.
+[<DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)>]
+extern uint32 GetRawInputDeviceInfo([<In>]nativeint hDevice, [<In>]uint32 uiCommand, [<Out>] System.Text.StringBuilder pData, [<In; Out>]uint32& pcbSize)
+
+// GetRawInputDeviceList: call once with IntPtr.Zero to get the count.
+[<DllImport("user32.dll", SetLastError = true)>]
+extern uint32 GetRawInputDeviceList([<In>]nativeint pRawInputDeviceList, [<In; Out>]uint32& puiNumDevices, [<In>]uint32 cbSize)
 
 [<DllImport("user32.dll", SetLastError = true)>]
 extern nativeint WindowFromPoint(POINT point)

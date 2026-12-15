@@ -68,6 +68,7 @@
     <Compile Include="src\WinError.fs" />
     <Compile Include="src\WinCursor.fs" />
     <Compile Include="src\Dialog.fs" />
+    <Compile Include="src\Device.fs" />
     <Compile Include="src\RawInput.fs" />
     <Compile Include="src\Mouse.fs" />
     <Compile Include="src\Keyboard.fs" />
