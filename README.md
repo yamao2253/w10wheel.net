@@ -1,4 +1,6 @@
 # W10Wheel.NET
+
+[日本語版 README](README.ja.md)
 W10Wheel.NET is the Mouse Wheel Simulator for Windows 10.  
 [W10Wheel (Java Edition)](https://github.com/ykon/w10wheel) ported to .NET Framework.
 ## Supported
